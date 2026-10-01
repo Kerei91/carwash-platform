@@ -54,6 +54,8 @@ export interface Order {
   created_at: string
   started_at: string | null
   completed_at: string | null
+  arrived_at?: string | null   // клиент на месте (онлайн — по кнопке «Я на месте»)
+  turn_at?: string | null      // когда подошла очередь
   box?: Box
   order_services?: OrderService[]
 }

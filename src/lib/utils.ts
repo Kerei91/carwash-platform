@@ -29,6 +29,11 @@ export function calculateEta(
   }
 }
 
+// Одна цифра для крупного показа («~15 мин») — середина диапазона calculateEta
+export function etaMinutes(eta: EtaResult): number {
+  return Math.max(5, eta.minutes_max - 5)
+}
+
 export function getStatusLabel(status: Order['status']): string {
   const labels: Record<Order['status'], string> = {
     waiting: 'Ожидает',

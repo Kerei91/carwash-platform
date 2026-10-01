@@ -3,6 +3,7 @@
 import { Order, Box } from '@/types'
 import { getStatusLabel, getStatusColor, formatPrice, formatTime } from '@/lib/utils'
 import { createClient } from '@/lib/supabase/client'
+import { CAR_TYPES } from '@/lib/queue'
 
 interface Props {
   order: Order
@@ -39,6 +40,11 @@ export default function OrderCard({ order, boxes, onUpdate }: Props) {
     onUpdate()
   }
 
+  async function markArrived() {
+    await supabase.from('orders').update({ arrived_at: new Date().toISOString() }).eq('id', order.id)
+    onUpdate()
+  }
+
   async function cancel() {
     await supabase.from('orders').update({ status: 'cancelled' }).eq('id', order.id)
     onUpdate()
@@ -67,6 +73,11 @@ export default function OrderCard({ order, boxes, onUpdate }: Props) {
                 Онлайн
               </span>
             )}
+            {order.status === 'waiting' && order.source === 'online' && (
+              order.arrived_at
+                ? <span className="text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-700 border border-green-200">✓ На месте</span>
+                : <span className="text-xs px-2 py-0.5 rounded-full bg-orange-100 text-orange-700 border border-orange-200">В пути</span>
+            )}
           </div>
 
           <p className="text-gray-700 font-medium truncate">
@@ -76,7 +87,21 @@ export default function OrderCard({ order, boxes, onUpdate }: Props) {
           {order.car_number && (
             <p className="text-sm text-gray-500 mt-0.5">
               🚗 {order.car_number}
+              {order.car_type !== 'sedan' && (
+                <span className="ml-2 text-xs text-gray-400">· {CAR_TYPES.find(t => t.key === order.car_type)?.label}</span>
+              )}
             </p>
+          )}
+
+          {/* Что заказал клиент */}
+          {(order.order_services?.length ?? 0) > 0 && (
+            <div className="flex flex-wrap gap-1 mt-1.5">
+              {order.order_services!.map(os => (
+                <span key={os.id} className="text-xs px-2 py-0.5 rounded-md bg-gray-100 text-gray-600">
+                  {os.service?.name ?? 'Услуга'}
+                </span>
+              ))}
+            </div>
           )}
 
           <p className="text-xs text-gray-400 mt-1">
@@ -116,6 +141,15 @@ export default function OrderCard({ order, boxes, onUpdate }: Props) {
           >
             {nextStatusLabel[order.status]}
           </button>
+          {order.status === 'waiting' && order.source === 'online' && !order.arrived_at && (
+            <button
+              onClick={markArrived}
+              className="px-3 py-2 rounded-lg bg-green-50 hover:bg-green-100 text-green-700 text-sm font-medium transition-colors"
+              title="Клиент приехал"
+            >
+              На месте
+            </button>
+          )}
           {order.status === 'waiting' && (
             <button
               onClick={cancel}

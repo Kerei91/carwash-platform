@@ -4,7 +4,9 @@ import { useEffect, useState, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { Order, Box, Service } from '@/types'
-import { calculateEta } from '@/lib/utils'
+import {
+  simulateQueue, displayMinutes, orderDuration, settingsOf, DEFAULT_ETA, type WashSettings,
+} from '@/lib/queue'
 import OrderCard from '@/components/OrderCard'
 import AddClientModal from '@/components/AddClientModal'
 
@@ -17,6 +19,8 @@ export default function OperatorPage() {
   const [orders, setOrders] = useState<Order[]>([])
   const [boxes, setBoxes] = useState<Box[]>([])
   const [services, setServices] = useState<Service[]>([])
+  const [settings, setSettings] = useState<WashSettings>(settingsOf(null))
+  const [etaCfg, setEtaCfg] = useState({ k: DEFAULT_ETA.k, defaultDuration: DEFAULT_ETA.defaultDuration })
   const [showModal, setShowModal] = useState(false)
   const [loading, setLoading] = useState(true)
   const [activeTab, setActiveTab] = useState<'active' | 'done'>('active')
@@ -35,20 +39,29 @@ export default function OperatorPage() {
   const loadData = useCallback(async () => {
     if (!carWashId) return
 
-    const [ordersRes, boxesRes, servicesRes] = await Promise.all([
+    // Начало сегодняшнего дня по Астане (UTC+5) — завершённые показываем только за сегодня
+    const astana = new Date(Date.now() + 5 * 3600 * 1000)
+    const todayStart = new Date(Date.UTC(astana.getUTCFullYear(), astana.getUTCMonth(), astana.getUTCDate()) - 5 * 3600 * 1000).toISOString()
+
+    const [ordersRes, boxesRes, servicesRes, washRes, cfgRes] = await Promise.all([
       supabase
         .from('orders')
         .select('*, box:boxes(*), order_services(*, service:services(*))')
         .eq('car_wash_id', carWashId)
+        .or(`status.in.(waiting,in_progress),created_at.gte.${todayStart}`)
         .order('position', { ascending: true })
         .order('created_at', { ascending: true }),
       supabase.from('boxes').select('*').eq('car_wash_id', carWashId).eq('is_active', true),
       supabase.from('services').select('*').eq('car_wash_id', carWashId).eq('is_active', true),
+      supabase.from('car_washes').select('*').eq('id', carWashId).single(),
+      supabase.from('eta_config').select('k_coefficient, default_duration_minutes').eq('car_wash_id', carWashId).maybeSingle(),
     ])
 
     if (ordersRes.data) setOrders(ordersRes.data as Order[])
     if (boxesRes.data) setBoxes(boxesRes.data)
     if (servicesRes.data) setServices(servicesRes.data)
+    if (washRes.data) setSettings(settingsOf(washRes.data))
+    if (cfgRes.data) setEtaCfg({ k: Number(cfgRes.data.k_coefficient), defaultDuration: cfgRes.data.default_duration_minutes })
     setLoading(false)
   }, [carWashId, supabase])
 
@@ -80,13 +93,14 @@ export default function OperatorPage() {
   const waitingCount = orders.filter(o => o.status === 'waiting').length
   const inProgressCount = orders.filter(o => o.status === 'in_progress').length
 
-  const eta = carWashId ? calculateEta(
-    waitingCount,
-    inProgressCount,
-    boxes.filter(b => b.is_active).length,
-    20,
-    1.2
-  ) : null
+  // Сколько ждать новому клиенту — та же модель, что видят клиенты
+  const etaMin = displayMinutes(simulateQueue(
+    activeOrders.map(o => ({
+      id: o.id, status: o.status as 'waiting' | 'in_progress', position: o.position, created_at: o.created_at,
+      started_at: o.started_at, duration: orderDuration(o.order_services, etaCfg.defaultDuration),
+    })),
+    { boxes: boxes.length || DEFAULT_ETA.boxes, ...etaCfg },
+  ).newcomer)
 
   if (loading) {
     return (
@@ -129,8 +143,8 @@ export default function OperatorPage() {
             <p className="text-xs text-blue-600 mt-0.5">Моются</p>
           </div>
           <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-center">
-            <p className="text-lg font-bold text-gray-700">{eta?.label ?? '—'}</p>
-            <p className="text-xs text-gray-500 mt-0.5">ETA</p>
+            <p className="text-lg font-bold text-gray-700">~{etaMin} мин</p>
+            <p className="text-xs text-gray-500 mt-0.5">Ожидание</p>
           </div>
         </div>
 
@@ -162,7 +176,7 @@ export default function OperatorPage() {
                 : 'text-gray-500 hover:text-gray-700'
             }`}
           >
-            Завершённые ({doneOrders.length})
+            Сегодня завершены ({doneOrders.length})
           </button>
         </div>
 
@@ -200,6 +214,7 @@ export default function OperatorPage() {
         <AddClientModal
           carWashId={carWashId}
           services={services}
+          settings={settings}
           onClose={() => setShowModal(false)}
           onAdded={loadData}
         />
