@@ -12,7 +12,7 @@ import { createClient } from '@/lib/supabase/client'
 import { getTicket, saveTicket, clearTicket } from '@/lib/myTicket'
 import {
   fetchWashQueue, simulateQueue, displayMinutes, loadLevel, openState, hoursText, settingsOf,
-  priceFor, durationFor, joinErrorText, CAR_TYPES, DEFAULT_ETA,
+  priceFor, durationFor, joinErrorText, predictionFields, waitRange, insertOrder, CAR_TYPES, DEFAULT_ETA,
   type CarType, type QueueOrder, type EtaCfg, type WashSettings,
 } from '@/lib/queue'
 
@@ -126,6 +126,7 @@ export default function CarWashDetailPage() {
   const inProgress = orders.filter(o => o.status === 'in_progress')
   const sim        = simulateQueue(orders, cfg, nowMs || undefined)
   const eta        = displayMinutes(sim.newcomer)
+  const range      = waitRange(sim.newcomer, cfg)   // «обычно 10–15 мин» — когда накоплена статистика
   const load_      = loadLevel(sim.newcomer)
 
   const myOrder    = myReg ? orders.find(o => o.id === myReg.id) : undefined
@@ -158,9 +159,7 @@ export default function CarWashDetailPage() {
       .from('orders').select('position').eq('car_wash_id', carWashId)
       .in('status', ['waiting', 'in_progress']).order('position', { ascending: false }).limit(1)
 
-    const { data: newOrder, error } = await supabase
-      .from('orders')
-      .insert({
+    const { data: newOrder, error } = await insertOrder(supabase, {
         car_wash_id: carWashId,
         client_name: clientName.trim() || 'Клиент',
         client_phone: clientPhone.trim() || null,
@@ -170,8 +169,8 @@ export default function CarWashDetailPage() {
         source: 'online',
         position: (posData?.[0]?.position ?? 0) + 1,
         total_price: totalPrice,
+        ...predictionFields(sim.newcomer),   // запоминаем обещание — на этом прогноз учится
       })
-      .select().single()
 
     if (error || !newOrder) {
       setJoining(false)
@@ -432,6 +431,13 @@ export default function CarWashDetailPage() {
               <p className="text-sm text-emerald-400 font-semibold text-right">Очереди нет —<br />приезжайте</p>
             )}
           </div>
+          {!loading && (
+            <p className="mt-1 text-xs text-slate-500">
+              {range
+                ? <>Обычно {range.lo}–{range.hi} мин · прогноз уточняется по реальным мойкам</>
+                : 'Прогноз по прайсу — станет точнее, когда накопится статистика моек'}
+            </p>
+          )}
 
           <div className="mt-5 grid grid-cols-2 gap-3">
             {/* Боксы */}

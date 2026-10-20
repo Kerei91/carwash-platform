@@ -3,17 +3,18 @@
 import { useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { Service } from '@/types'
-import { CAR_TYPES, priceFor, durationFor, joinErrorText, type CarType, type WashSettings } from '@/lib/queue'
+import { CAR_TYPES, priceFor, durationFor, joinErrorText, predictionFields, insertOrder, type CarType, type WashSettings } from '@/lib/queue'
 
 interface Props {
   carWashId: string
   services: Service[]
   settings: WashSettings
+  predictedWait: number
   onClose: () => void
   onAdded: () => void
 }
 
-export default function AddClientModal({ carWashId, services, settings, onClose, onAdded }: Props) {
+export default function AddClientModal({ carWashId, services, settings, predictedWait, onClose, onAdded }: Props) {
   const supabase = createClient()
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
@@ -60,9 +61,7 @@ export default function AddClientModal({ carWashId, services, settings, onClose,
 
     const position = (posData?.[0]?.position ?? 0) + 1
 
-    const { data: order, error } = await supabase
-      .from('orders')
-      .insert({
+    const { data: order, error } = await insertOrder(supabase, {
         car_wash_id: carWashId,
         client_name: name || null,
         client_phone: phone || null,
@@ -72,9 +71,8 @@ export default function AddClientModal({ carWashId, services, settings, onClose,
         status: 'waiting',
         position,
         total_price: totalPrice,
+        ...predictionFields(predictedWait),
       })
-      .select()
-      .single()
 
     if (error || !order) {
       setLoading(false)

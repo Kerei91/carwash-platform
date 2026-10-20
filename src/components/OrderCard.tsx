@@ -1,5 +1,6 @@
 'use client'
 
+import { useEffect, useState } from 'react'
 import { Order, Box } from '@/types'
 import { getStatusLabel, getStatusColor, formatPrice, formatTime } from '@/lib/utils'
 import { createClient } from '@/lib/supabase/client'
@@ -9,6 +10,7 @@ interface Props {
   order: Order
   boxes: Box[]
   onUpdate: () => void
+  expectedMinutes?: number   // обычная длительность такого заказа (выученная)
 }
 
 const nextStatus: Record<Order['status'], Order['status'] | null> = {
@@ -27,9 +29,21 @@ const nextStatusLabel: Record<Order['status'], string> = {
   no_show: '',
 }
 
-export default function OrderCard({ order, boxes, onUpdate }: Props) {
+export default function OrderCard({ order, boxes, onUpdate, expectedMinutes }: Props) {
   const supabase = createClient()
   const next = nextStatus[order.status]
+
+  // Моется вдвое дольше обычного — скорее всего, забыли нажать «Завершить».
+  // Забытые кнопки портят обучение прогноза, поэтому напоминаем.
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 60000)
+    return () => clearInterval(t)
+  }, [])
+  const washingMin = order.status === 'in_progress' && order.started_at
+    ? Math.round((now - new Date(order.started_at).getTime()) / 60000)
+    : 0
+  const tooLong = !!expectedMinutes && washingMin > Math.max(expectedMinutes * 2, expectedMinutes + 15)
 
   async function advance() {
     if (!next) return
@@ -113,6 +127,12 @@ export default function OrderCard({ order, boxes, onUpdate }: Props) {
           <p className="font-bold text-gray-800">{formatPrice(order.total_price)}</p>
         </div>
       </div>
+
+      {tooLong && (
+        <p className="mt-3 text-sm rounded-lg bg-amber-50 border border-amber-200 text-amber-800 px-3 py-2">
+          Моется уже {washingMin} мин (обычно ~{Math.round(expectedMinutes!)}). Машина готова? Нажмите «Завершить»
+        </p>
+      )}
 
       {/* Назначить бокс */}
       {(order.status === 'waiting' || order.status === 'in_progress') && (

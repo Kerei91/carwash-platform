@@ -5,7 +5,8 @@ import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { Order, Box, Service } from '@/types'
 import {
-  simulateQueue, displayMinutes, orderDuration, settingsOf, DEFAULT_ETA, type WashSettings,
+  simulateQueue, displayMinutes, orderDuration, settingsOf, buildEtaCfg, DEFAULT_ETA,
+  type WashSettings, type EtaCfg, type WashStatsRow, type ServiceStatsRow,
 } from '@/lib/queue'
 import OrderCard from '@/components/OrderCard'
 import AddClientModal from '@/components/AddClientModal'
@@ -21,7 +22,7 @@ export default function OperatorPage() {
   const [boxes, setBoxes] = useState<Box[]>([])
   const [services, setServices] = useState<Service[]>([])
   const [settings, setSettings] = useState<WashSettings>(settingsOf(null))
-  const [etaCfg, setEtaCfg] = useState({ k: DEFAULT_ETA.k, defaultDuration: DEFAULT_ETA.defaultDuration })
+  const [etaCfg, setEtaCfg] = useState<EtaCfg>(DEFAULT_ETA)
   const [showModal, setShowModal] = useState(false)
   const [loading, setLoading] = useState(true)
   const [activeTab, setActiveTab] = useState<'active' | 'done'>('active')
@@ -45,7 +46,7 @@ export default function OperatorPage() {
     const astana = new Date(Date.now() + 5 * 3600 * 1000)
     const todayStart = new Date(Date.UTC(astana.getUTCFullYear(), astana.getUTCMonth(), astana.getUTCDate()) - 5 * 3600 * 1000).toISOString()
 
-    const [ordersRes, boxesRes, servicesRes, washRes, cfgRes] = await Promise.all([
+    const [ordersRes, boxesRes, servicesRes, washRes, cfgRes, washStatsRes, serviceStatsRes] = await Promise.all([
       supabase
         .from('orders')
         .select('*, box:boxes(*), order_services(*, service:services(*))')
@@ -57,13 +58,18 @@ export default function OperatorPage() {
       supabase.from('services').select('*').eq('car_wash_id', carWashId).eq('is_active', true),
       supabase.from('car_washes').select('*').eq('id', carWashId).single(),
       supabase.from('eta_config').select('k_coefficient, default_duration_minutes').eq('car_wash_id', carWashId).maybeSingle(),
+      supabase.from('eta_wash_stats').select('*').eq('car_wash_id', carWashId).maybeSingle(),
+      supabase.from('eta_service_stats').select('*').eq('car_wash_id', carWashId),
     ])
 
     if (ordersRes.data) setOrders(ordersRes.data as Order[])
     if (boxesRes.data) setBoxes(boxesRes.data)
     if (servicesRes.data) setServices(servicesRes.data)
     if (washRes.data) setSettings(settingsOf(washRes.data))
-    if (cfgRes.data) setEtaCfg({ k: Number(cfgRes.data.k_coefficient), defaultDuration: cfgRes.data.default_duration_minutes })
+    setEtaCfg(buildEtaCfg(
+      boxesRes.data?.length ?? 0, cfgRes.data,
+      washStatsRes.data as WashStatsRow, (serviceStatsRes.data ?? []) as ServiceStatsRow[],
+    ))
     setLoading(false)
   }, [carWashId, supabase])
 
@@ -95,14 +101,15 @@ export default function OperatorPage() {
   const waitingCount = orders.filter(o => o.status === 'waiting').length
   const inProgressCount = orders.filter(o => o.status === 'in_progress').length
 
-  // Сколько ждать новому клиенту — та же модель, что видят клиенты
-  const etaMin = displayMinutes(simulateQueue(
+  // Сколько ждать новому клиенту — та же модель (с самообучением), что видят клиенты
+  const newcomerWait = simulateQueue(
     activeOrders.map(o => ({
       id: o.id, status: o.status as 'waiting' | 'in_progress', position: o.position, created_at: o.created_at,
-      started_at: o.started_at, duration: orderDuration(o.order_services, etaCfg.defaultDuration),
+      started_at: o.started_at, duration: orderDuration(o.order_services, etaCfg),
     })),
-    { boxes: boxes.length || DEFAULT_ETA.boxes, ...etaCfg },
-  ).newcomer)
+    etaCfg,
+  ).newcomer
+  const etaMin = displayMinutes(newcomerWait)
 
   if (loading) {
     return (
@@ -198,6 +205,7 @@ export default function OperatorPage() {
                   order={order}
                   boxes={boxes}
                   onUpdate={loadData}
+                  expectedMinutes={orderDuration(order.order_services, etaCfg)}
                 />
               ))
           )}
@@ -222,6 +230,7 @@ export default function OperatorPage() {
           carWashId={carWashId}
           services={services}
           settings={settings}
+          predictedWait={newcomerWait}
           onClose={() => setShowModal(false)}
           onAdded={loadData}
         />

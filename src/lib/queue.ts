@@ -95,21 +95,87 @@ export type QueueOrder = {
   position: number | null
   created_at: string
   started_at: string | null
-  duration: number          // минуты по выбранным услугам (или по умолчанию)
+  duration: number          // реальные минуты заказа (с учётом выученного — см. orderDuration)
   car_number?: string | null
   source?: string | null
   arrived_at?: string | null
   turn_at?: string | null
 }
 
-export type EtaCfg = { boxes: number; k: number; defaultDuration: number }
+// ─── Самообучение ─────────────────────────────────────────────
+// Статистику считает база (supabase/04_eta_learning.sql) по завершённым мойкам за 30 дней.
+// Пока примеров мало — работаем по прайсу и настройкам, как раньше.
 
-export const DEFAULT_ETA: EtaCfg = { boxes: 3, k: 1.2, defaultDuration: 20 }
+const MIN_SERVICE_SAMPLES = 5    // столько моек услуги нужно, чтобы верить её реальной длительности
+const MIN_FACTOR_SAMPLES  = 5    // ... чтобы верить реальному запасу мойки
+const MIN_ERROR_SAMPLES   = 10   // ... чтобы поправлять прогноз на его же ошибку
 
-// Длительность заказа = сумма его услуг; если услуги не выбраны — значение по умолчанию
-export function orderDuration(services: { duration_minutes: number }[] | null | undefined, defaultDuration: number) {
-  const sum = (services ?? []).reduce((s, x) => s + (x.duration_minutes || 0), 0)
-  return sum > 0 ? sum : defaultDuration
+export type EtaCfg = {
+  boxes: number
+  k: number                              // запас для услуг без своей статистики (факт / прайс)
+  defaultDuration: number                // реальные минуты заказа без выбранных услуг
+  serviceRatio: Record<string, number>   // выученное «факт / прайс» по каждой услуге
+  bias: number                           // поправка: на сколько прогноз обычно ошибается, мин
+  errLo: number | null                   // разброс ошибки (20% и 80%) — для интервала «10–15 мин»
+  errHi: number | null
+  errAbs: number | null                  // средняя ошибка по модулю — для панели менеджера
+  errSamples: number
+  learned: { services: number; factor: boolean; defaultDuration: boolean; bias: boolean }
+}
+
+export const DEFAULT_ETA: EtaCfg = {
+  boxes: 3, k: 1.2, defaultDuration: 24, serviceRatio: {}, bias: 0,
+  errLo: null, errHi: null, errAbs: null, errSamples: 0,
+  learned: { services: 0, factor: false, defaultDuration: false, bias: false },
+}
+
+type EtaConfigRow = { k_coefficient: number | string | null; default_duration_minutes: number | null } | null | undefined
+export type WashStatsRow = {
+  car_wash_id: string
+  factor: number | null; factor_samples: number
+  default_min: number | null; default_samples: number
+  bias_min: number | null; err_lo: number | null; err_hi: number | null
+  err_abs_avg: number | null; err_samples: number
+} | null | undefined
+export type ServiceStatsRow = { car_wash_id: string; service_id: string; ratio: number | null; samples: number }
+
+// Собираем настройки прогноза: выученное, если примеров достаточно, иначе — прайс и настройки мойки
+export function buildEtaCfg(boxes: number, conf: EtaConfigRow, wash: WashStatsRow, services: ServiceStatsRow[]): EtaCfg {
+  const confK = Number(conf?.k_coefficient ?? DEFAULT_ETA.k)
+  const factorOk = (wash?.factor_samples ?? 0) >= MIN_FACTOR_SAMPLES && wash?.factor != null
+  const k = factorOk ? Number(wash!.factor) : confK
+  const defaultOk = (wash?.default_samples ?? 0) >= MIN_SERVICE_SAMPLES && wash?.default_min != null
+  const errSamples = Number(wash?.err_samples ?? 0)
+  const biasOk = errSamples >= MIN_ERROR_SAMPLES && wash?.bias_min != null
+
+  const serviceRatio: Record<string, number> = {}
+  for (const s of services) {
+    if (Number(s.samples) >= MIN_SERVICE_SAMPLES && s.ratio != null) serviceRatio[s.service_id] = Number(s.ratio)
+  }
+
+  return {
+    boxes: boxes || DEFAULT_ETA.boxes,
+    k,
+    defaultDuration: defaultOk ? Number(wash!.default_min) : (conf?.default_duration_minutes ?? 20) * k,
+    serviceRatio,
+    bias: biasOk ? Number(wash!.bias_min) : 0,
+    errLo: biasOk && wash?.err_lo != null ? Number(wash.err_lo) : null,
+    errHi: biasOk && wash?.err_hi != null ? Number(wash.err_hi) : null,
+    errAbs: wash?.err_abs_avg != null ? Number(wash.err_abs_avg) : null,
+    errSamples,
+    learned: { services: Object.keys(serviceRatio).length, factor: factorOk, defaultDuration: defaultOk, bias: biasOk },
+  }
+}
+
+// Реальная длительность заказа: каждая услуга × её выученное «факт / прайс»
+// (или общий запас мойки); без услуг — типичная длительность заказа
+export function orderDuration(
+  services: { service_id?: string | null; duration_minutes: number }[] | null | undefined,
+  cfg: EtaCfg,
+) {
+  const list = (services ?? []).filter(s => s.duration_minutes > 0)
+  if (!list.length) return cfg.defaultDuration
+  return list.reduce((sum, s) => sum + s.duration_minutes * ((s.service_id && cfg.serviceRatio[s.service_id]) || cfg.k), 0)
 }
 
 export function sortQueue<T extends Pick<QueueOrder, 'position' | 'created_at'>>(orders: T[]) {
@@ -119,13 +185,14 @@ export function sortQueue<T extends Pick<QueueOrder, 'position' | 'created_at'>>
 
 // Моделируем боксы: кто моется — занимает бокс до конца своей услуги,
 // ожидающие по очереди встают в бокс, который освободится раньше всех.
+// В конце — поправка на обычную ошибку прогноза этой мойки.
 export function simulateQueue(orders: QueueOrder[], cfg: EtaCfg, now = Date.now()) {
   const boxes = Array.from({ length: Math.max(1, cfg.boxes) }, () => 0)
   const nextFree = () => boxes.indexOf(Math.min(...boxes))
 
   for (const o of orders.filter(o => o.status === 'in_progress')) {
     const elapsed = o.started_at ? (now - new Date(o.started_at).getTime()) / 60000 : 0
-    const remaining = Math.max(o.duration * cfg.k - elapsed, 5)  // затянулось — считаем, что осталось ~5 мин
+    const remaining = Math.max(o.duration - elapsed, 5)  // затянулось — считаем, что осталось ~5 мин
     const i = nextFree()
     boxes[i] += remaining
   }
@@ -133,11 +200,19 @@ export function simulateQueue(orders: QueueOrder[], cfg: EtaCfg, now = Date.now(
   const startIn: Record<string, number> = {}
   for (const o of sortQueue(orders.filter(o => o.status === 'waiting'))) {
     const i = nextFree()
-    startIn[o.id] = boxes[i]
-    boxes[i] += o.duration * cfg.k
+    startIn[o.id] = Math.max(0, boxes[i] + cfg.bias)
+    boxes[i] += o.duration
   }
 
-  return { startIn, newcomer: Math.min(...boxes) }
+  return { startIn, newcomer: Math.max(0, Math.min(...boxes) + cfg.bias) }
+}
+
+// Интервал «обычно 10–15 мин» — только когда накоплена статистика ошибок
+export function waitRange(wait: number, cfg: EtaCfg): { lo: number; hi: number } | null {
+  if (cfg.errLo == null || cfg.errHi == null) return null
+  const lo = Math.max(0, Math.floor((wait + cfg.errLo - cfg.bias) / 5) * 5)
+  const hi = Math.max(lo + 5, Math.ceil((wait + cfg.errHi - cfg.bias) / 5) * 5)
+  return { lo, hi }
 }
 
 // Число для показа: округляем вверх до 5 минут, минимум 5
@@ -160,24 +235,35 @@ export function joinErrorText(message: string | undefined) {
   return 'Не получилось записаться. Попробуйте ещё раз.'
 }
 
+// Что сохранить в заказ при записи — чтобы потом сравнить обещание с фактом
+export function predictionFields(waitMinutes: number) {
+  return {
+    predicted_wait_min: Math.round(waitMinutes * 10) / 10,
+    predicted_start_at: new Date(Date.now() + waitMinutes * 60000).toISOString(),
+  }
+}
+
 // ─── Загрузка очереди одной мойки ─────────────────────────────
 
 export async function fetchWashQueue(supabase: SupabaseClient, carWashId: string) {
-  const [ordersRes, boxesRes, cfgRes] = await Promise.all([
+  const [ordersRes, boxesRes, cfgRes, washStatsRes, serviceStatsRes] = await Promise.all([
     supabase
       .from('orders')
-      .select('*, order_services(duration_minutes)')
+      .select('*, order_services(service_id, duration_minutes)')
       .eq('car_wash_id', carWashId)
       .in('status', ['waiting', 'in_progress']),
     supabase.from('boxes').select('id').eq('car_wash_id', carWashId).eq('is_active', true),
     supabase.from('eta_config').select('k_coefficient, default_duration_minutes').eq('car_wash_id', carWashId).maybeSingle(),
+    supabase.from('eta_wash_stats').select('*').eq('car_wash_id', carWashId).maybeSingle(),   // нет до 04_eta_learning.sql — тогда null
+    supabase.from('eta_service_stats').select('*').eq('car_wash_id', carWashId),
   ])
 
-  const cfg: EtaCfg = {
-    boxes:           boxesRes.data?.length || DEFAULT_ETA.boxes,
-    k:               Number(cfgRes.data?.k_coefficient ?? DEFAULT_ETA.k),
-    defaultDuration: cfgRes.data?.default_duration_minutes ?? DEFAULT_ETA.defaultDuration,
-  }
+  const cfg = buildEtaCfg(
+    boxesRes.data?.length ?? 0,
+    cfgRes.data,
+    washStatsRes.data as WashStatsRow,
+    (serviceStatsRes.data ?? []) as ServiceStatsRow[],
+  )
 
   const orders: QueueOrder[] = sortQueue((ordersRes.data ?? []).map(o => ({
     id: o.id,
@@ -185,7 +271,7 @@ export async function fetchWashQueue(supabase: SupabaseClient, carWashId: string
     position: o.position,
     created_at: o.created_at,
     started_at: o.started_at,
-    duration: orderDuration(o.order_services, cfg.defaultDuration),
+    duration: orderDuration(o.order_services, cfg),
     car_number: o.car_number,
     source: o.source,
     arrived_at: o.arrived_at ?? o.created_at,   // до миграции поля нет — считаем «на месте»
@@ -193,4 +279,18 @@ export async function fetchWashQueue(supabase: SupabaseClient, carWashId: string
   })))
 
   return { orders, cfg, ok: !ordersRes.error }
+}
+
+// ─── Запись в очередь ─────────────────────────────────────────
+
+// Поля, которые появляются только после SQL-скриптов 03/04. Если скрипт ещё не выполнен,
+// запись не должна ломаться — повторяем без этих полей.
+const OPTIONAL_ORDER_FIELDS = ['push_token', 'predicted_wait_min', 'predicted_start_at']
+
+export async function insertOrder(supabase: SupabaseClient, row: Record<string, unknown>) {
+  const first = await supabase.from('orders').insert(row).select().single()
+  const msg = first.error?.message ?? ''
+  if (!first.error || !OPTIONAL_ORDER_FIELDS.some(f => msg.includes(f))) return first
+  const trimmed = Object.fromEntries(Object.entries(row).filter(([k]) => !OPTIONAL_ORDER_FIELDS.includes(k)))
+  return supabase.from('orders').insert(trimmed).select().single()
 }

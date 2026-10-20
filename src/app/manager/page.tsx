@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import { createClient } from '@/lib/supabase/client'
 import WashSettingsForm from '@/components/WashSettingsForm'
+import LearningCard from '@/components/LearningCard'
 
 type Period = 'today' | '7d' | '30d'
 type Tab = 'overview' | 'settings'
@@ -234,6 +235,8 @@ export default function ManagerPage() {
                 <BarChart data={byHour} format={v => `${v} ${plural(v, 'машина', 'машины', 'машин')}`} axisFormat={v => (Number.isInteger(v) ? String(v) : '')} />
               </ChartCard>
             </div>
+
+            <LearningCard carWashId={carWashId} />
 
             {/* Популярные услуги */}
             <div className="mt-4 bg-white rounded-2xl border border-gray-200 p-5">

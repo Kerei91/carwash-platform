@@ -8,8 +8,8 @@ import {
 } from 'lucide-react'
 import { createClient } from '@/lib/supabase/client'
 import {
-  simulateQueue, displayMinutes, loadLevel, openState, settingsOf, orderDuration, fetchWashQueue,
-  DEFAULT_ETA, type Load, type QueueOrder, type WashSettings,
+  simulateQueue, displayMinutes, loadLevel, openState, settingsOf, orderDuration, fetchWashQueue, buildEtaCfg,
+  DEFAULT_ETA, type Load, type QueueOrder, type WashSettings, type WashStatsRow, type ServiceStatsRow,
 } from '@/lib/queue'
 import { DEMO_WASHES } from '@/lib/demoWashes'
 import { getTicket, clearTicket, type MyTicket } from '@/lib/myTicket'
@@ -101,22 +101,25 @@ export default function ClientListPage() {
     if (new URLSearchParams(window.location.search).has('demo')) {
       setIsDemo(true)
       setWashes(DEMO_WASHES.map(w => toWashItem(
-        w, ((w.waiting + w.inProgress) / DEFAULT_ETA.boxes) * DEFAULT_ETA.defaultDuration * DEFAULT_ETA.k, settingsOf(null),
+        w, ((w.waiting + w.inProgress) / DEFAULT_ETA.boxes) * DEFAULT_ETA.defaultDuration, settingsOf(null),
       )))
       setLoading(false)
       return
     }
 
     try {
-      // Всё для всех моек сразу — пятью запросами, а не по несколько на каждую
-      const [cwsRes, ordersRes, servicesRes, boxesRes, cfgRes] = await Promise.all([
+      // Всё для всех моек сразу — семью запросами, а не по несколько на каждую
+      const [cwsRes, ordersRes, servicesRes, boxesRes, cfgRes, washStatsRes, serviceStatsRes] = await Promise.all([
         supabase.from('car_washes').select('*').eq('is_active', true),
         supabase.from('orders')
-          .select('id, car_wash_id, status, position, created_at, started_at, order_services(duration_minutes)')
+          .select('id, car_wash_id, status, position, created_at, started_at, order_services(service_id, duration_minutes)')
           .in('status', ['waiting', 'in_progress']),
         supabase.from('services').select('car_wash_id, price'),
         supabase.from('boxes').select('car_wash_id').eq('is_active', true),
         supabase.from('eta_config').select('car_wash_id, k_coefficient, default_duration_minutes'),
+        // Выученная статистика (04_eta_learning.sql); если ещё нет — прогноз по прайсу
+        supabase.from('eta_wash_stats').select('*'),
+        supabase.from('eta_service_stats').select('*'),
       ])
 
       if (cwsRes.error || !cwsRes.data) throw cwsRes.error
@@ -125,17 +128,19 @@ export default function ClientListPage() {
       const services = servicesRes.data ?? []
       const boxes    = boxesRes.data    ?? []
       const cfgs     = cfgRes.data      ?? []
+      const washStats    = (washStatsRes.data ?? []) as NonNullable<WashStatsRow>[]
+      const serviceStats = (serviceStatsRes.data ?? []) as ServiceStatsRow[]
 
       setWashes(cwsRes.data.map((cw) => {
-        const c   = cfgs.find(x => x.car_wash_id === cw.id)
-        const cfg = {
-          boxes:           boxes.filter(b => b.car_wash_id === cw.id).length || DEFAULT_ETA.boxes,
-          k:               Number(c?.k_coefficient ?? DEFAULT_ETA.k),
-          defaultDuration: c?.default_duration_minutes ?? DEFAULT_ETA.defaultDuration,
-        }
+        const cfg = buildEtaCfg(
+          boxes.filter(b => b.car_wash_id === cw.id).length,
+          cfgs.find(x => x.car_wash_id === cw.id),
+          washStats.find(x => x.car_wash_id === cw.id),
+          serviceStats.filter(x => x.car_wash_id === cw.id),
+        )
         const own: QueueOrder[] = orders.filter(o => o.car_wash_id === cw.id).map(o => ({
           id: o.id, status: o.status, position: o.position, created_at: o.created_at, started_at: o.started_at,
-          duration: orderDuration(o.order_services, cfg.defaultDuration),
+          duration: orderDuration(o.order_services, cfg),
         }))
         const prices = services.filter(s => s.car_wash_id === cw.id).map(s => s.price)
         return toWashItem({
