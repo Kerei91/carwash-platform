@@ -1,32 +1,46 @@
 'use client'
 
 import { useState } from 'react'
+import { createClient } from '@/lib/supabase/client'
 
-const PINS: Record<string, { id: string; name: string; role: string; car_wash_id: string }> = {
-  '1234': { id: 'staff-1', name: 'Асель Нурова', role: 'operator', car_wash_id: '11111111-1111-1111-1111-111111111111' },
-  '5678': { id: 'staff-2', name: 'Берик Сейтов', role: 'manager', car_wash_id: '11111111-1111-1111-1111-111111111111' },
-}
+// Куда вести сотрудника после входа
+const HOME: Record<string, string> = { operator: '/operator', manager: '/manager', admin: '/admin' }
 
+// ВРЕМЕННО: PIN проверяется по таблице staff прямо из браузера.
+// Это небезопасно (часть 2 плана — настоящий вход), но уже позволяет
+// заводить сотрудников новых моек из админки, а не вписывать PIN в код.
 export default function LoginPage() {
+  const supabase = createClient()
   const [pin, setPin] = useState('')
   const [error, setError] = useState('')
+  const [checking, setChecking] = useState(false)
 
-  function handleLogin(currentPin: string) {
-    const staff = PINS[currentPin]
-    if (!staff) {
-      setError('Неверный PIN-код')
+  async function handleLogin(currentPin: string) {
+    setChecking(true)
+    const { data: staff, error: dbError } = await supabase
+      .from('staff')
+      .select('id, name, role, car_wash_id')
+      .eq('pin', currentPin)
+      .eq('is_active', true)
+      .limit(1)
+      .maybeSingle()
+    setChecking(false)
+
+    if (dbError || !staff) {
+      setError(dbError ? 'Нет связи с сервером' : 'Неверный PIN-код')
       setPin('')
       return
     }
     localStorage.setItem('staff_id', staff.id)
-    localStorage.setItem('staff_name', staff.name)
+    localStorage.setItem('staff_name', staff.name ?? '')
     localStorage.setItem('staff_role', staff.role)
-    localStorage.setItem('car_wash_id', staff.car_wash_id)
-    window.location.href = staff.role === 'manager' ? '/manager' : '/operator'
+    if (staff.car_wash_id) localStorage.setItem('car_wash_id', staff.car_wash_id)
+    else localStorage.removeItem('car_wash_id')
+    window.location.assign(HOME[staff.role] ?? '/operator')
   }
 
   function pressDigit(digit: string) {
-    if (pin.length >= 4) return
+    if (pin.length >= 4 || checking) return
     const next = pin + digit
     setPin(next)
     setError('')
@@ -45,8 +59,8 @@ export default function LoginPage() {
       <div className="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-sm">
         <div className="text-center mb-8">
           <div className="text-4xl mb-3">🚗</div>
-          <h1 className="text-2xl font-bold text-gray-800">АвтоЧистка</h1>
-          <p className="text-gray-500 mt-1">Введите PIN-код</p>
+          <h1 className="text-2xl font-bold text-gray-800">WashQueue</h1>
+          <p className="text-gray-500 mt-1">Вход для сотрудников — введите PIN-код</p>
         </div>
 
         <div className="flex justify-center gap-4 mb-6">
@@ -55,7 +69,7 @@ export default function LoginPage() {
               key={i}
               className={`w-4 h-4 rounded-full border-2 transition-all ${
                 i < pin.length ? 'bg-blue-600 border-blue-600' : 'bg-white border-gray-300'
-              }`}
+              } ${checking ? 'animate-pulse' : ''}`}
             />
           ))}
         </div>
@@ -88,15 +102,6 @@ export default function LoginPage() {
             ⌫
           </button>
         </div>
-
-        {pin.length === 4 && (
-          <button
-            onClick={() => handleLogin(pin)}
-            className="w-full mt-4 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold"
-          >
-            Войти →
-          </button>
-        )}
       </div>
     </div>
   )
