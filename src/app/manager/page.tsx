@@ -230,10 +230,10 @@ export default function ManagerPage() {
                 title={days === 1 ? 'Выручка по часам' : 'Выручка по дням'}
                 subtitle="только завершённые мойки"
               >
-                <BarChart data={revenueSeries} format={money} axisFormat={v => v >= 1000 ? `${Math.round(v / 1000).toLocaleString('ru-RU')} тыс` : String(Math.round(v))} />
+                <BarChart data={revenueSeries} format={money} axisFormat={v => v >= 1000 ? `${(v / 1000).toLocaleString('ru-RU', { maximumFractionDigits: 1 })} тыс` : String(Math.round(v))} />
               </ChartCard>
               <ChartCard title="Когда приезжают" subtitle="записи по часам — видно пиковое время">
-                <BarChart data={byHour} format={v => `${v} ${plural(v, 'машина', 'машины', 'машин')}`} axisFormat={v => String(Math.round(v))} />
+                <BarChart data={byHour} format={v => `${v} ${plural(v, 'машина', 'машины', 'машин')}`} axisFormat={v => (Number.isInteger(v) ? String(v) : '')} />
               </ChartCard>
             </div>
 

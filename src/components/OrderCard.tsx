@@ -56,7 +56,7 @@ export default function OrderCard({ order, boxes, onUpdate }: Props) {
   }
 
   return (
-    <div className={`border rounded-xl p-4 bg-white shadow-sm transition-all ${
+    <div className={`border border-gray-200 rounded-xl p-4 bg-white shadow-sm transition-all ${
       order.status === 'in_progress' ? 'ring-2 ring-blue-400' : ''
     }`}>
       <div className="flex items-start justify-between gap-2">

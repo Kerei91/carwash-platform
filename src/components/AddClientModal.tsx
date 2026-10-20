@@ -102,7 +102,7 @@ export default function AddClientModal({ carWashId, services, settings, onClose,
   return (
     <div className="fixed inset-0 bg-black/50 flex items-end sm:items-center justify-center z-50 p-4">
       <div className="bg-white rounded-2xl w-full max-w-md max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between p-4 border-b">
+        <div className="flex items-center justify-between p-4 border-b border-gray-200">
           <h2 className="text-lg font-bold text-gray-800">Добавить клиента</h2>
           <button
             onClick={onClose}
@@ -197,7 +197,7 @@ export default function AddClientModal({ carWashId, services, settings, onClose,
           </div>
         </div>
 
-        <div className="p-4 border-t bg-gray-50 rounded-b-2xl">
+        <div className="p-4 border-t border-gray-200 bg-gray-50 rounded-b-2xl">
           <div className="flex items-center justify-between mb-3">
             <span className="text-gray-600">Итого:</span>
             <span className="text-xl font-bold text-gray-800">
