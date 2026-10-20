@@ -22,7 +22,7 @@ export default function LoginPage() {
     localStorage.setItem('staff_name', staff.name)
     localStorage.setItem('staff_role', staff.role)
     localStorage.setItem('car_wash_id', staff.car_wash_id)
-    window.location.href = '/operator'
+    window.location.href = staff.role === 'manager' ? '/manager' : '/operator'
   }
 
   function pressDigit(digit: string) {

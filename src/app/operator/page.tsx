@@ -16,6 +16,7 @@ export default function OperatorPage() {
 
   const [carWashId, setCarWashId] = useState<string | null>(null)
   const [staffName, setStaffName] = useState('')
+  const [staffRole, setStaffRole] = useState('')
   const [orders, setOrders] = useState<Order[]>([])
   const [boxes, setBoxes] = useState<Box[]>([])
   const [services, setServices] = useState<Service[]>([])
@@ -34,6 +35,7 @@ export default function OperatorPage() {
     }
     setCarWashId(id)
     setStaffName(name ?? 'Оператор')
+    setStaffRole(localStorage.getItem('staff_role') ?? '')
   }, [router])
 
   const loadData = useCallback(async () => {
@@ -122,12 +124,17 @@ export default function OperatorPage() {
             <h1 className="text-lg font-bold text-gray-800">🚗 Панель оператора</h1>
             <p className="text-xs text-gray-500">{staffName}</p>
           </div>
+          <div className="flex items-center gap-4">
+          {staffRole === 'manager' && (
+            <a href="/manager" className="text-sm font-semibold text-blue-600 hover:text-blue-700">Панель менеджера</a>
+          )}
           <button
             onClick={logout}
             className="text-sm text-gray-400 hover:text-red-500 transition-colors"
           >
             Выйти
           </button>
+          </div>
         </div>
       </header>
 
