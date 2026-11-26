@@ -12,7 +12,8 @@ import { createClient } from '@/lib/supabase/client'
 import { getTicket, saveTicket, clearTicket } from '@/lib/myTicket'
 import {
   fetchWashQueue, simulateQueue, displayMinutes, loadLevel, openState, hoursText, settingsOf,
-  priceFor, durationFor, joinErrorText, predictionFields, waitRange, insertOrder, CAR_TYPES, DEFAULT_ETA,
+  priceFor, durationFor, joinErrorText, waitRange, joinQueue, myOrderStatus, cancelMyOrder, checkinMyOrder,
+  subscribeQueue, CAR_TYPES, DEFAULT_ETA,
   type CarType, type QueueOrder, type EtaCfg, type WashSettings,
 } from '@/lib/queue'
 
@@ -71,7 +72,7 @@ export default function CarWashDetailPage() {
   const [copied,      setCopied]      = useState(false)
 
   // Моя запись
-  const [myReg,      setMyReg]      = useState<{ id: string; carNumber: string } | null>(null)
+  const [myReg,      setMyReg]      = useState<{ id: string; carNumber: string; token: string } | null>(null)
   const [myOutcome,  setMyOutcome]  = useState<'done' | 'no_show' | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const [checkingIn, setCheckingIn] = useState(false)
@@ -81,7 +82,7 @@ export default function CarWashDetailPage() {
     void Promise.resolve().then(() => {
       setNowMs(Date.now())
       const t = getTicket()
-      if (t && t.carWashId === carWashId) setMyReg({ id: t.orderId, carNumber: t.carNumber })
+      if (t && t.carWashId === carWashId) setMyReg({ id: t.orderId, carNumber: t.carNumber, token: t.clientToken })
     })
     const clock = setInterval(() => setNowMs(Date.now()), 1000)
     return () => clearInterval(clock)
@@ -103,10 +104,7 @@ export default function CarWashDetailPage() {
 
     void Promise.resolve().then(load)
 
-    const channel = supabase
-      .channel(`detail-${carWashId}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'orders', filter: `car_wash_id=eq.${carWashId}` }, () => load())
-      .subscribe()
+    const channel = subscribeQueue(supabase, `detail-${carWashId}`, carWashId, load)
 
     return () => { supabase.removeChannel(channel) }
   }, [load, supabase, carWashId])
@@ -114,8 +112,8 @@ export default function CarWashDetailPage() {
   // Моей записи больше нет в очереди → помыли, неявка или отменили
   useEffect(() => {
     if (!myReg || loading || orders.some(o => o.id === myReg.id)) return
-    supabase.from('orders').select('status').eq('id', myReg.id).maybeSingle().then(({ data }) => {
-      if (data?.status === 'done' || data?.status === 'no_show') setMyOutcome(data.status)
+    myOrderStatus(supabase, myReg.id, myReg.token).then(status => {
+      if (status === 'done' || status === 'no_show') setMyOutcome(status)
       else { clearTicket(); setMyReg(null) }
     })
   }, [orders, myReg, loading, supabase])
@@ -154,23 +152,16 @@ export default function CarWashDetailPage() {
     if (!plate) { setJoinError('Введите номер машины'); return }
     setJoining(true); setJoinError('')
 
-    // Место в очереди назначает база (02_queue_logic.sql); здесь — запасной вариант
-    const { data: posData } = await supabase
-      .from('orders').select('position').eq('car_wash_id', carWashId)
-      .in('status', ['waiting', 'in_progress']).order('position', { ascending: false }).limit(1)
-
-    const { data: newOrder, error } = await insertOrder(supabase, {
-        car_wash_id: carWashId,
-        client_name: clientName.trim() || 'Клиент',
-        client_phone: clientPhone.trim() || null,
-        car_number: plate,
-        car_type: carType,
-        status: 'waiting',
-        source: 'online',
-        position: (posData?.[0]?.position ?? 0) + 1,
-        total_price: totalPrice,
-        ...predictionFields(sim.newcomer),   // запоминаем обещание — на этом прогноз учится
-      })
+    // Место, цену и время считает база (join_queue в 05_security.sql); услуги оператор увидит в панели
+    const { order: newOrder, error } = await joinQueue(supabase, {
+      carWashId,
+      carNumber: plate,
+      carType,
+      clientName: clientName.trim() || 'Клиент',
+      clientPhone: clientPhone.trim() || null,
+      serviceIds: chosen.map(s => s.id),
+      predictedWaitMin: sim.newcomer,   // запоминаем обещание — на этом прогноз учится
+    })
 
     if (error || !newOrder) {
       setJoining(false)
@@ -178,17 +169,10 @@ export default function CarWashDetailPage() {
       return
     }
 
-    // Выбранные услуги — оператор увидит их в своей панели
-    if (chosen.length) {
-      await supabase.from('order_services').insert(
-        chosen.map(s => ({ order_id: newOrder.id, service_id: s.id, price: s.price, duration_minutes: s.duration_minutes }))
-      )
-    }
-
     setJoining(false)
-    setMyReg({ id: newOrder.id, carNumber: plate })
+    setMyReg({ id: newOrder.id, carNumber: plate, token: newOrder.clientToken })
     setMyOutcome(null)
-    saveTicket({ orderId: newOrder.id, carNumber: plate, carWashId, carWashName: carWash?.name ?? 'Автомойка' })
+    saveTicket({ orderId: newOrder.id, clientToken: newOrder.clientToken, carNumber: plate, carWashId, carWashName: carWash?.name ?? 'Автомойка' })
     setShowSheet(false); setClientName(''); setClientPhone(''); setCarNumber(''); setSelected([])
     load()
     window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -197,7 +181,7 @@ export default function CarWashDetailPage() {
   async function handleCheckin() {
     if (!myReg) return
     setCheckingIn(true)
-    await supabase.from('orders').update({ arrived_at: new Date().toISOString() }).eq('id', myReg.id)
+    await checkinMyOrder(supabase, myReg.id, myReg.token)
     setCheckingIn(false)
     load()
   }
@@ -205,7 +189,7 @@ export default function CarWashDetailPage() {
   async function handleCancel() {
     if (!myReg || !confirm('Отменить запись в очереди?')) return
     setCancelling(true)
-    await supabase.from('orders').update({ status: 'cancelled' }).eq('id', myReg.id)
+    await cancelMyOrder(supabase, myReg.id, myReg.token)
     clearTicket(); setMyReg(null); setCancelling(false)
     load()
   }

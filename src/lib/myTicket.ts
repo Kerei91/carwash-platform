@@ -3,6 +3,7 @@
 
 export type MyTicket = {
   orderId: string
+  clientToken: string   // секрет записи: без него база не даст отменить или подтвердить
   carNumber: string
   carWashId: string
   carWashName: string
@@ -13,7 +14,8 @@ const KEY = 'washqueue:ticket'
 export function getTicket(): MyTicket | null {
   try {
     const raw = localStorage.getItem(KEY)
-    return raw ? (JSON.parse(raw) as MyTicket) : null
+    const t = raw ? (JSON.parse(raw) as MyTicket) : null
+    return t?.clientToken ? t : null   // старые билеты без токена (до 05_security.sql) не годятся
   } catch {
     return null
   }

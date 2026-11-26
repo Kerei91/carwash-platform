@@ -232,6 +232,8 @@ export function loadLevel(waitMinutes: number): Load {
 export function joinErrorText(message: string | undefined) {
   if (message?.includes('WASH_CLOSED')) return 'Мойка сейчас закрыта — онлайн-запись недоступна'
   if (message?.includes('DUPLICATE_CAR')) return 'Эта машина уже стоит в очереди на этой мойке'
+  if (message?.includes('NO_CAR_NUMBER')) return 'Введите номер машины'
+  if (message?.includes('TOO_MANY')) return 'Слишком много записей за последние минуты — попробуйте чуть позже'
   return 'Не получилось записаться. Попробуйте ещё раз.'
 }
 
@@ -245,13 +247,14 @@ export function predictionFields(waitMinutes: number) {
 
 // ─── Загрузка очереди одной мойки ─────────────────────────────
 
+// Очередь для клиентов: представление queue_public (05_security.sql) — без телефонов и имён,
+// номера чужих машин уже замаскированы базой.
 export async function fetchWashQueue(supabase: SupabaseClient, carWashId: string) {
   const [ordersRes, boxesRes, cfgRes, washStatsRes, serviceStatsRes] = await Promise.all([
     supabase
-      .from('orders')
-      .select('*, order_services(service_id, duration_minutes)')
-      .eq('car_wash_id', carWashId)
-      .in('status', ['waiting', 'in_progress']),
+      .from('queue_public')
+      .select('*')
+      .eq('car_wash_id', carWashId),
     supabase.from('boxes').select('id').eq('car_wash_id', carWashId).eq('is_active', true),
     supabase.from('eta_config').select('k_coefficient, default_duration_minutes').eq('car_wash_id', carWashId).maybeSingle(),
     supabase.from('eta_wash_stats').select('*').eq('car_wash_id', carWashId).maybeSingle(),   // нет до 04_eta_learning.sql — тогда null
@@ -281,7 +284,61 @@ export async function fetchWashQueue(supabase: SupabaseClient, carWashId: string
   return { orders, cfg, ok: !ordersRes.error }
 }
 
-// ─── Запись в очередь ─────────────────────────────────────────
+// ─── Действия клиента (через функции базы, 05_security.sql) ───
+// Клиент не видит таблицу orders. При записи база выдаёт секретный clientToken —
+// только с ним можно отменить запись, нажать «Я на месте» или узнать её статус.
+
+export type JoinParams = {
+  carWashId: string
+  carNumber: string
+  carType: CarType
+  clientName: string
+  clientPhone: string | null
+  serviceIds: string[]
+  pushToken?: string | null
+  predictedWaitMin: number
+}
+
+export async function joinQueue(supabase: SupabaseClient, p: JoinParams) {
+  const { data, error } = await supabase.rpc('join_queue', {
+    p_car_wash_id: p.carWashId,
+    p_car_number: p.carNumber,
+    p_car_type: p.carType,
+    p_client_name: p.clientName,
+    p_client_phone: p.clientPhone,
+    p_service_ids: p.serviceIds,
+    p_push_token: p.pushToken ?? null,
+    p_predicted_wait_min: Math.round(p.predictedWaitMin * 10) / 10,
+  })
+  const row = (data as { id: string; client_token: string }[] | null)?.[0]
+  return { order: row ? { id: row.id, clientToken: row.client_token } : null, error }
+}
+
+export async function myOrderStatus(supabase: SupabaseClient, id: string, token: string) {
+  const { data } = await supabase.rpc('my_order_status', { p_id: id, p_token: token })
+  return (data as string | null) ?? null
+}
+
+export async function cancelMyOrder(supabase: SupabaseClient, id: string, token: string) {
+  return supabase.rpc('cancel_my_order', { p_id: id, p_token: token })
+}
+
+export async function checkinMyOrder(supabase: SupabaseClient, id: string, token: string) {
+  return supabase.rpc('checkin_my_order', { p_id: id, p_token: token })
+}
+
+// Живое обновление для клиентов: база отмечает в queue_signals, что очередь мойки изменилась.
+// carWashId не задан — слушаем все мойки (список на главной).
+export function subscribeQueue(supabase: SupabaseClient, name: string, carWashId: string | null, onChange: () => void) {
+  return supabase
+    .channel(name)
+    .on('postgres_changes',
+      { event: '*', schema: 'public', table: 'queue_signals', ...(carWashId ? { filter: `car_wash_id=eq.${carWashId}` } : {}) },
+      () => onChange())
+    .subscribe()
+}
+
+// ─── Запись в очередь сотрудником (панель оператора) ──────────
 
 // Поля, которые появляются только после SQL-скриптов 03/04. Если скрипт ещё не выполнен,
 // запись не должна ломаться — повторяем без этих полей.

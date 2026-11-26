@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import dynamic from 'next/dynamic'
 import {
-  Plus, ArrowLeft, MapPin, AlertTriangle, Check, Loader2, LogOut, Store, Users, ListOrdered, Power, KeyRound, Eye, EyeOff,
+  Plus, ArrowLeft, MapPin, AlertTriangle, Check, Loader2, LogOut, Store, Users, ListOrdered, Power, KeyRound,
 } from 'lucide-react'
 import { createClient } from '@/lib/supabase/client'
+import { requireStaff, signOutStaff } from '@/lib/staffAuth'
 import WashSettingsForm from '@/components/WashSettingsForm'
 
 const LocationPicker = dynamic(() => import('@/components/LocationPicker'), {
@@ -25,7 +26,7 @@ type Wash = {
 
 type WashSummary = Wash & { services: number; boxes: number; staff: number; today: number; queue: number }
 
-type Staff = { id: string; name: string | null; phone: string; role: 'operator' | 'manager' | 'admin'; pin: string | null; is_active: boolean }
+type Staff = { id: string; name: string | null; phone: string; role: 'operator' | 'manager' | 'admin'; is_active: boolean }
 
 type View = { kind: 'list' } | { kind: 'new' } | { kind: 'edit'; id: string }
 
@@ -49,17 +50,13 @@ export default function AdminPage() {
   const [ready, setReady] = useState(false)
   const [view, setView] = useState<View>({ kind: 'list' })
 
-  // Доступ только для администратора платформы (настоящий вход — часть «Защита данных»)
+  // Доступ только для администратора платформы
   useEffect(() => {
-    void Promise.resolve().then(() => {
-      if (localStorage.getItem('staff_role') !== 'admin') { window.location.replace('/login'); return }
-      setReady(true)
-    })
+    requireStaff(['admin']).then(me => { if (me) setReady(true) })
   }, [])
 
   function logout() {
-    localStorage.clear()
-    window.location.replace('/login')
+    signOutStaff()
   }
 
   if (!ready) return <div className="min-h-screen bg-gray-50" />
@@ -358,8 +355,16 @@ function EditWash({ id, onBack }: { id: string; onBack: () => void }) {
 
 // ───────────────────────────── Сотрудники ─────────────────────────────
 
-function randomPin() {
-  return String(Math.floor(1000 + Math.random() * 9000))
+// Аккаунты сотрудников создаёт сервер (/api/staff) — у браузера нет на это прав.
+// PIN показывается один раз: в базе он хранится только в виде хэша.
+async function staffApi(body: Record<string, unknown>): Promise<{ pin?: string; error?: string }> {
+  const { data: { session } } = await createClient().auth.getSession()
+  const res = await fetch('/api/staff', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token ?? ''}` },
+    body: JSON.stringify(body),
+  })
+  return res.json().catch(() => ({ error: 'Нет связи с сервером' }))
 }
 
 function StaffManager({ carWashId }: { carWashId: string }) {
@@ -368,44 +373,35 @@ function StaffManager({ carWashId }: { carWashId: string }) {
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
   const [role, setRole] = useState<'operator' | 'manager'>('operator')
-  const [pin, setPin] = useState(randomPin)
-  const [shown, setShown] = useState<Record<string, boolean>>({})
+  const [issued, setIssued] = useState<{ name: string; phone: string; pin: string } | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   const load = useCallback(async () => {
-    const { data } = await supabase.from('staff').select('id, name, phone, role, pin, is_active').eq('car_wash_id', carWashId).order('created_at')
+    const { data } = await supabase.from('staff').select('id, name, phone, role, is_active').eq('car_wash_id', carWashId).order('created_at')
     setStaff((data ?? []) as Staff[])
   }, [carWashId, supabase])
 
   useEffect(() => { void Promise.resolve().then(load) }, [load])
 
-  // PIN должен быть уникальным на всей платформе — по нему определяется, кто входит
-  async function pinTaken(p: string, exceptId?: string) {
-    const { data } = await supabase.from('staff').select('id').eq('pin', p)
-    return (data ?? []).some(r => r.id !== exceptId)
-  }
-
   async function add() {
     setError('')
     if (!name.trim()) { setError('Укажите имя'); return }
     if (!phone.trim()) { setError('Укажите телефон'); return }
-    if (!/^\d{4}$/.test(pin)) { setError('PIN — ровно 4 цифры'); return }
     setBusy(true)
-    if (await pinTaken(pin)) { setBusy(false); setError('Такой PIN уже занят — нажмите «Другой»'); return }
-    const { error: e } = await supabase.from('staff').insert({ car_wash_id: carWashId, name: name.trim(), phone: phone.trim(), role, pin, is_active: true })
+    const r = await staffApi({ action: 'create', carWashId, name: name.trim(), phone: phone.trim(), role })
     setBusy(false)
-    if (e) { setError(e.message.includes('duplicate') ? 'Сотрудник с таким телефоном уже есть' : 'Не удалось добавить'); return }
-    setName(''); setPhone(''); setPin(randomPin())
+    if (r.error || !r.pin) { setError(r.error ?? 'Не удалось добавить'); return }
+    setIssued({ name: name.trim(), phone: phone.trim(), pin: r.pin })
+    setName(''); setPhone('')
     load()
   }
 
   async function newPin(s: Staff) {
-    let p = randomPin()
-    while (await pinTaken(p, s.id)) p = randomPin()
-    await supabase.from('staff').update({ pin: p }).eq('id', s.id)
-    setShown(prev => ({ ...prev, [s.id]: true }))
-    load()
+    if (!confirm(`Выдать новый PIN для ${s.name || s.phone}? Старый перестанет работать.`)) return
+    const r = await staffApi({ action: 'reset_pin', staffId: s.id })
+    if (r.error || !r.pin) { alert(r.error ?? 'Не удалось сменить PIN'); return }
+    setIssued({ name: s.name || 'Сотрудник', phone: s.phone, pin: r.pin })
   }
 
   async function toggle(s: Staff) {
@@ -417,6 +413,18 @@ function StaffManager({ carWashId }: { carWashId: string }) {
 
   return (
     <div className="max-w-3xl space-y-4">
+      {issued && (
+        <section className="bg-emerald-50 border border-emerald-200 rounded-2xl p-5">
+          <p className="font-bold text-emerald-900 flex items-center gap-2"><KeyRound className="w-4 h-4" /> PIN для {issued.name}</p>
+          <p className="text-3xl font-mono font-bold tracking-[0.3em] text-emerald-900 mt-2">{issued.pin}</p>
+          <p className="text-sm text-emerald-800 mt-2">
+            Вход: страница /login → телефон {issued.phone} → этот PIN. Сообщите его сотруднику —
+            больше он нигде не показывается. Забыл — выдайте новый.
+          </p>
+          <button onClick={() => setIssued(null)} className="mt-3 h-9 px-3 rounded-lg bg-white border border-emerald-200 text-sm">Готово, сообщил</button>
+        </section>
+      )}
+
       <section className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
         {staff.length === 0 ? (
           <p className="p-5 text-sm text-gray-500">Сотрудников пока нет — без оператора мойка не сможет принимать клиентов</p>
@@ -426,9 +434,6 @@ function StaffManager({ carWashId }: { carWashId: string }) {
               <p className={`font-semibold ${s.is_active ? '' : 'text-gray-400 line-through'}`}>{s.name || 'Без имени'}</p>
               <p className="text-xs text-gray-500">{ROLE_LABEL[s.role]} · {s.phone}</p>
             </div>
-            <button onClick={() => setShown(p => ({ ...p, [s.id]: !p[s.id] }))} className="flex items-center gap-1.5 h-9 px-3 rounded-lg bg-gray-100 text-sm font-mono tabular-nums">
-              {shown[s.id] ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />} PIN {shown[s.id] ? s.pin : '••••'}
-            </button>
             <button onClick={() => newPin(s)} className="flex items-center gap-1.5 h-9 px-3 rounded-lg border border-gray-200 text-sm hover:bg-gray-50">
               <KeyRound className="w-4 h-4" /> Новый PIN
             </button>
@@ -443,25 +448,19 @@ function StaffManager({ carWashId }: { carWashId: string }) {
         <h3 className="font-bold">Добавить сотрудника</h3>
         <div className="grid sm:grid-cols-2 gap-4 mt-3">
           <Field label="Имя"><input value={name} onChange={e => setName(e.target.value)} placeholder="Асель Нурова" className={field} /></Field>
-          <Field label="Телефон"><input value={phone} onChange={e => setPhone(e.target.value)} placeholder="+7 701 000 0000" className={field} /></Field>
+          <Field label="Телефон (по нему входит)"><input value={phone} onChange={e => setPhone(e.target.value)} placeholder="+7 701 000 0000" inputMode="tel" className={field} /></Field>
           <Field label="Роль">
             <select value={role} onChange={e => setRole(e.target.value as 'operator' | 'manager')} className={field}>
               <option value="operator">Оператор — ведёт очередь</option>
               <option value="manager">Менеджер — статистика и настройки</option>
             </select>
           </Field>
-          <Field label="PIN для входа">
-            <div className="flex gap-2">
-              <input value={pin} onChange={e => setPin(e.target.value.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" className={`${field} font-mono tracking-widest`} />
-              <button onClick={() => setPin(randomPin())} className="h-10 px-3 rounded-lg border border-gray-200 text-sm hover:bg-gray-50 shrink-0">Другой</button>
-            </div>
-          </Field>
         </div>
         {error && <p className="text-sm text-red-600 mt-3">{error}</p>}
         <button onClick={add} disabled={busy} className="mt-4 h-10 px-5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold disabled:opacity-50 flex items-center gap-2">
           {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} Добавить
         </button>
-        <p className="text-xs text-gray-400 mt-3">Сообщите сотруднику его PIN — он входит на странице /login</p>
+        <p className="text-xs text-gray-400 mt-3">PIN из 6 цифр создаётся автоматически и показывается один раз</p>
       </section>
     </div>
   )

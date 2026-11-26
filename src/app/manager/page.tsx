@@ -6,6 +6,7 @@ import {
   Wallet, Car, Clock, Timer, UserX, Smartphone, Loader2, LogOut, ListChecks,
 } from 'lucide-react'
 import { createClient } from '@/lib/supabase/client'
+import { requireStaff, signOutStaff, STAFF_HOME } from '@/lib/staffAuth'
 import WashSettingsForm from '@/components/WashSettingsForm'
 import LearningCard from '@/components/LearningCard'
 
@@ -65,14 +66,13 @@ export default function ManagerPage() {
   const [washName, setWashName] = useState('')
   const [loading, setLoading] = useState(true)
 
-  // Доступ только для менеджера (настоящий вход сделаем в части «Защита данных»)
+  // Доступ: менеджер своей мойки; админ — если мойка указана в ?wash=…
   useEffect(() => {
-    void Promise.resolve().then(() => {
-      const id = localStorage.getItem('car_wash_id')
-      const role = localStorage.getItem('staff_role')
-      if (!id || role !== 'manager') { window.location.replace('/login'); return }
-      setCarWashId(id)
-      setStaffName(localStorage.getItem('staff_name') ?? 'Менеджер')
+    requireStaff(['manager', 'admin']).then(me => {
+      if (!me) return
+      if (!me.carWashId) { window.location.replace(STAFF_HOME[me.role]); return }
+      setCarWashId(me.carWashId)
+      setStaffName(me.name || 'Менеджер')
     })
   }, [])
 
@@ -157,8 +157,7 @@ export default function ManagerPage() {
   }, [orders, days])
 
   function logout() {
-    localStorage.clear()
-    window.location.replace('/login')
+    signOutStaff()
   }
 
   if (!carWashId) return <div className="min-h-screen bg-gray-50" />

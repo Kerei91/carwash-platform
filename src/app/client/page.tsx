@@ -9,6 +9,7 @@ import {
 import { createClient } from '@/lib/supabase/client'
 import {
   simulateQueue, displayMinutes, loadLevel, openState, settingsOf, orderDuration, fetchWashQueue, buildEtaCfg,
+  myOrderStatus, subscribeQueue,
   DEFAULT_ETA, type Load, type QueueOrder, type WashSettings, type WashStatsRow, type ServiceStatsRow,
 } from '@/lib/queue'
 import { DEMO_WASHES } from '@/lib/demoWashes'
@@ -111,9 +112,9 @@ export default function ClientListPage() {
       // Всё для всех моек сразу — семью запросами, а не по несколько на каждую
       const [cwsRes, ordersRes, servicesRes, boxesRes, cfgRes, washStatsRes, serviceStatsRes] = await Promise.all([
         supabase.from('car_washes').select('*').eq('is_active', true),
-        supabase.from('orders')
-          .select('id, car_wash_id, status, position, created_at, started_at, order_services(service_id, duration_minutes)')
-          .in('status', ['waiting', 'in_progress']),
+        // Без телефонов и имён — только то, что нужно для прогноза (05_security.sql)
+        supabase.from('queue_public')
+          .select('id, car_wash_id, status, position, created_at, started_at, order_services'),
         supabase.from('services').select('car_wash_id, price'),
         supabase.from('boxes').select('car_wash_id').eq('is_active', true),
         supabase.from('eta_config').select('car_wash_id, k_coefficient, default_duration_minutes'),
@@ -159,19 +160,16 @@ export default function ClientListPage() {
     }
   }, [supabase])
 
-  // Живое обновление: любое изменение в orders → перезагружаем список.
+  // Живое обновление: база отмечает изменения очередей в queue_signals → перезагружаем список.
   // Небольшая задержка, чтобы не дёргать базу 10 раз при пачке изменений.
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     void Promise.resolve().then(load)
 
-    const channel = supabase
-      .channel('client-list')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
-        if (reloadTimer.current) clearTimeout(reloadTimer.current)
-        reloadTimer.current = setTimeout(load, 500)
-      })
-      .subscribe()
+    const channel = subscribeQueue(supabase, 'client-list', null, () => {
+      if (reloadTimer.current) clearTimeout(reloadTimer.current)
+      reloadTimer.current = setTimeout(load, 500)
+    })
 
     // Запасной вариант на случай обрыва соединения
     const fallback = setInterval(load, 60000)
@@ -593,8 +591,8 @@ function ActiveTicket() {
 
     if (!me) {
       // В очереди нет — помыли, не дождались подтверждения или запись отменили
-      const { data: own } = await supabase.from('orders').select('status').eq('id', t.orderId).maybeSingle()
-      if (own?.status === 'done' || own?.status === 'no_show') setState({ status: own.status, position: 0, eta: 0, needCheckin: false })
+      const status = await myOrderStatus(supabase, t.orderId, t.clientToken)
+      if (status === 'done' || status === 'no_show') setState({ status, position: 0, eta: 0, needCheckin: false })
       else { clearTicket(); setTicket(null) }
       return
     }
@@ -616,10 +614,7 @@ function ActiveTicket() {
       if (!t) return
       setTicket(t)
       refresh(t)
-      channel = supabase
-        .channel(`ticket-${t.orderId}`)
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'orders', filter: `car_wash_id=eq.${t.carWashId}` }, () => refresh(t))
-        .subscribe()
+      channel = subscribeQueue(supabase, `ticket-${t.orderId}`, t.carWashId, () => refresh(t))
     })
     return () => { if (channel) supabase.removeChannel(channel) }
   }, [refresh, supabase])

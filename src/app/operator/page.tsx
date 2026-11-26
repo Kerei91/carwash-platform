@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
+import { requireStaff, signOutStaff, STAFF_HOME } from '@/lib/staffAuth'
 import { Order, Box, Service } from '@/types'
 import {
   simulateQueue, displayMinutes, orderDuration, settingsOf, buildEtaCfg, DEFAULT_ETA,
@@ -27,16 +28,15 @@ export default function OperatorPage() {
   const [loading, setLoading] = useState(true)
   const [activeTab, setActiveTab] = useState<'active' | 'done'>('active')
 
+  // Пускаем оператора и менеджера своей мойки; админа — если мойка указана в ?wash=…
   useEffect(() => {
-    const id = localStorage.getItem('car_wash_id')
-    const name = localStorage.getItem('staff_name')
-    if (!id) {
-      router.replace('/login')
-      return
-    }
-    setCarWashId(id)
-    setStaffName(name ?? 'Оператор')
-    setStaffRole(localStorage.getItem('staff_role') ?? '')
+    requireStaff(['operator', 'manager', 'admin']).then(me => {
+      if (!me) return
+      if (!me.carWashId) { router.replace(STAFF_HOME[me.role]); return }
+      setCarWashId(me.carWashId)
+      setStaffName(me.name || 'Оператор')
+      setStaffRole(me.role)
+    })
   }, [router])
 
   const loadData = useCallback(async () => {
@@ -92,8 +92,7 @@ export default function OperatorPage() {
   }, [carWashId, loadData, supabase])
 
   function logout() {
-    localStorage.clear()
-    router.replace('/login')
+    signOutStaff()
   }
 
   const activeOrders = orders.filter(o => ['waiting', 'in_progress'].includes(o.status))
